@@ -27,7 +27,7 @@ class ParcelEventEmitter extends EventEmitter {
         const entry = {
           event: 'parcel:booked',
           trackingId: payload.trackingId,
-          customerEmail: payload.customerEmail,
+          customerId: payload.customerId,
           charge: payload.charge,
           serviceType: payload.serviceType,
           queuedAt: payload.queuedAt,
@@ -49,7 +49,7 @@ class ParcelEventEmitter extends EventEmitter {
           trackingId: payload.trackingId,
           previousStatus: payload.previousStatus,
           newStatus: payload.newStatus,
-          updatedBy: payload.agentEmail,
+          updatedBy: payload.agentId || payload.agentEmail,
           queuedAt: payload.queuedAt,
           processedAt: new Date().toISOString(),
           backgroundDurationMs: Date.now() - startMs,
@@ -67,7 +67,7 @@ class ParcelEventEmitter extends EventEmitter {
         const entry = {
           event: 'parcel:cancelled',
           trackingId: payload.trackingId,
-          customerEmail: payload.customerEmail,
+          customerId: payload.customerId,
           queuedAt: payload.queuedAt,
           processedAt: new Date().toISOString(),
           backgroundDurationMs: Date.now() - startMs,

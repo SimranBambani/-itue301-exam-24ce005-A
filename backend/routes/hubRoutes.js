@@ -6,7 +6,7 @@ const { cache, CACHE_KEYS, invalidateHubCache } = require('../services/cacheServ
 
 const router = express.Router();
 
-// GET /api/v1/hubs (cached with node-cache)
+// GET /api/v1/hubs (Public, cached with node-cache)
 router.get('/', async (req, res, next) => {
   try {
     const startNs = process.hrtime.bigint();
@@ -70,22 +70,10 @@ router.post('/', authGuard, authorize('admin'), async (req, res, next) => {
   }
 });
 
-// PATCH /api/v1/hubs/:id (admin only)
-router.patch('/:id', authGuard, authorize('admin'), async (req, res, next) => {
+// PATCH /api/v1/hubs/:id (Agent toggles isOperational; invalidates cache)
+router.patch('/:id', authGuard, authorize('agent', 'admin'), async (req, res, next) => {
   try {
-    const allowedUpdates = {};
-    if (req.body.name !== undefined) allowedUpdates.name = req.body.name;
-    if (req.body.city !== undefined) allowedUpdates.city = req.body.city;
-    if (req.body.pincode !== undefined) allowedUpdates.pincode = req.body.pincode;
-    if (req.body.isOperational !== undefined) {
-      allowedUpdates.isOperational = req.body.isOperational;
-    }
-
-    const hub = await Hub.findByIdAndUpdate(req.params.id, allowedUpdates, {
-      new: true,
-      runValidators: true,
-    });
-
+    const hub = await Hub.findById(req.params.id);
     if (!hub) {
       return res.status(404).json({
         success: false,
@@ -93,11 +81,26 @@ router.patch('/:id', authGuard, authorize('admin'), async (req, res, next) => {
       });
     }
 
+    if (req.body.name !== undefined) hub.name = req.body.name;
+    if (req.body.city !== undefined) hub.city = req.body.city;
+    if (req.body.pincode !== undefined) hub.pincode = req.body.pincode;
+
+    if (req.body.isOperational !== undefined) {
+      hub.isOperational = Boolean(req.body.isOperational);
+    } else if (
+      req.body.name === undefined &&
+      req.body.city === undefined &&
+      req.body.pincode === undefined
+    ) {
+      hub.isOperational = !hub.isOperational;
+    }
+
+    await hub.save();
     invalidateHubCache();
 
     return res.status(200).json({
       success: true,
-      message: 'Hub updated successfully',
+      message: `Hub "${hub.name}" isOperational set to ${hub.isOperational}`,
       data: hub,
     });
   } catch (err) {

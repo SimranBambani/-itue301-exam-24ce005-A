@@ -14,10 +14,12 @@ Full-stack MERN web platform built for **SwiftParcel** to replace phone bookings
 ├── backend/
 │   ├── events/parcelEvents.js       # Custom EventEmitter for non-blocking background tasks
 │   ├── middleware/
-│   │   ├── authGuard.js             # Custom JWT verification middleware
+│   │   ├── authGuard.js             # Custom JWT verification middleware (attaches { id, role })
 │   │   ├── authorize.js             # Role-based access control middleware
-│   │   ├── errorHandler.js          # Centralized validation & concurrency error handler
-│   │   └── requestLogger.js         # Global request logger applied to every request
+│   │   ├── errorHandler.js          # Global error handler returning structured JSON (no stack trace)
+│   │   ├── notFoundHandler.js       # 404 handler for unknown routes
+│   │   ├── requestLogger.js         # Global [METHOD] [PATH] [STATUS] [RESPONSE-TIME ms] logger
+│   │   └── validateParcel.js        # Pre-DB POST /parcels body validator
 │   ├── models/
 │   │   ├── Customer.js              # Collection: Customer (bcrypt pre-save hook + validation)
 │   │   ├── Hub.js                   # Collection: Hub (pincode regex, unique name)
@@ -59,18 +61,23 @@ Example: `2 kg express = (50 + 40) × 1.5 = ₹135`.
 | :--- | :--- | :--- | :--- |
 | `GET` | `/api/v1/health` | Public | Server & MongoDB health status |
 | `GET` | `/api/v1/system/metrics` | `authGuard` | Live `node-cache` stats & `EventEmitter` logs |
-| `POST` | `/api/v1/auth/register` | Public | Register a new customer (`bcryptjs` hashed password) |
-| `POST` | `/api/v1/auth/login` | Public | Authenticate user and issue JWT |
+| `POST` | `/api/v1/auth/register` | Public | Register a customer (`bcrypt` hash, ignores client `role`) |
+| `POST` | `/api/v1/auth/login` | Public | Verify password, issue 1h JWT containing `id` and `role` |
 | `GET` | `/api/v1/auth/me` | `authGuard` | Fetch current authenticated profile |
 | `GET` | `/api/v1/hubs` | Public | List hubs (`node-cache` enabled with `X-Cache` header) |
 | `POST` | `/api/v1/hubs` | `authGuard`, `authorize('admin')` | Create hub & invalidate hubs cache |
-| `PATCH` | `/api/v1/hubs/:id` | `authGuard`, `authorize('admin')` | Update hub status & invalidate hubs cache |
-| `POST` | `/api/v1/parcels` | `authGuard` | Book parcel, compute charge, emit `parcel:booked` |
-| `GET` | `/api/v1/parcels/my` | `authGuard` | List parcels belonging to current customer |
+| `PATCH` | `/api/v1/hubs/:id` | `authGuard`, `authorize('agent', 'admin')` | Toggle `isOperational` & invalidate hubs cache |
+| `POST` | `/api/v1/parcels` | `authGuard`, `authorize('customer')`, `validateParcel` | Book parcel, compute charge, emit `parcel:booked` |
+| `GET` | `/api/v1/parcels/my` | `authGuard`, `authorize('customer')` | List parcels belonging to logged-in customer |
 | `GET` | `/api/v1/parcels/track/:trackingId` | Public | Cached parcel tracking lookup |
-| `PATCH` | `/api/v1/parcels/:trackingId/cancel` | `authGuard` | Cancel own `booked` parcel & emit `parcel:cancelled` |
+| `PATCH` | `/api/v1/parcels/:id/cancel` | `authGuard` (Owner only) | Cancel own `booked` parcel (`403` if not owner) |
 | `GET` | `/api/v1/parcels` | `authGuard`, `authorize('agent')` | List/filter all parcels for delivery agents |
-| `PATCH` | `/api/v1/parcels/:trackingId/status` | `authGuard`, `authorize('agent')` | Update status with optimistic concurrency check (`__v`) |
+| `PATCH` | `/api/v1/parcels/:id/status` | `authGuard`, `authorize('agent')` | Move parcel to next/specified status (`__v` check) |
+
+### Richardson Maturity Model Level
+
+This API reaches **Level 2 (Resources, HTTP Verbs, and HTTP Status Codes)** of the Richardson Maturity Model.
+It exposes distinct resource URIs (`/api/v1/auth/*`, `/api/v1/hubs/:id`, `/api/v1/parcels/:id/*`) manipulated with proper HTTP verbs (`GET`, `POST`, `PATCH`) and returns semantic status codes (`200`, `201`, `400`, `401`, `403`, `404`, `409`, `500`), without implementing Level 3 HATEOAS hypermedia controls.
 
 ## Running Locally
 

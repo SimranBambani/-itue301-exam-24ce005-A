@@ -95,9 +95,28 @@ async function runVerification() {
   });
   const adminToken = adminLogin.data.token;
 
+  const jwt = require('jsonwebtoken');
+  const regRes = await request(baseUrl, '/auth/register', {
+    method: 'POST',
+    body: {
+      name: 'Neha Shah',
+      email: 'neha@swiftparcel.in',
+      password: 'Password123',
+      phone: '9876543299',
+      role: 'agent', // Must be ignored!
+    },
+  });
+  assert.strictEqual(regRes.status, 201);
+  assert.strictEqual(regRes.data.customer.role, 'customer');
+  assert.strictEqual(regRes.data.customer.password, undefined);
+  const decoded = jwt.decode(regRes.data.token);
+  assert.strictEqual(decoded.role, 'customer');
+  assert.strictEqual(decoded.exp - decoded.iat, 3600); // 1h expiry
+  const nehaToken = regRes.data.token;
+
   const forbiddenAgent = await request(baseUrl, '/parcels', { token: custToken });
   assert.strictEqual(forbiddenAgent.status, 403);
-  console.log('Verified authGuard (401 unauthenticated) & authorize("agent") (403 for customer)');
+  console.log('Verified authGuard (401), register ignores client role, JWT 1h expiry, and authorize("agent") (403)');
 
   console.log('\n=== 3. Node-Cache Measured Evidence (GET /api/v1/hubs) ===');
   const missRes = await request(baseUrl, '/hubs');
@@ -124,6 +143,33 @@ async function runVerification() {
   assert.strictEqual(afterInvalidate.data.cacheStatus, 'MISS');
   assert.strictEqual(afterInvalidate.data.count, 4);
   console.log('Verified cache invalidation after POST /hubs (next GET is MISS with 4 hubs)');
+
+  // Verify agent can toggle hub isOperational and invalidate cache
+  const toggleHubRes = await request(baseUrl, `/hubs/${hubs[0]._id}`, {
+    method: 'PATCH',
+    token: agentToken,
+  });
+  assert.strictEqual(toggleHubRes.status, 200);
+  assert.strictEqual(toggleHubRes.data.data.isOperational, false);
+  // Restore operational status for parcel booking test
+  await request(baseUrl, `/hubs/${hubs[0]._id}`, {
+    method: 'PATCH',
+    token: agentToken,
+    body: { isOperational: true },
+  });
+
+  // Verify validateParcel returns 400 on invalid POST body before DB call
+  const invalidParcelRes = await request(baseUrl, '/parcels', {
+    method: 'POST',
+    token: custToken,
+    body: {
+      originHubId: hubs[0]._id,
+      destinationCity: '   ',
+      weightKg: 'not-a-number',
+      serviceType: 'express',
+    },
+  });
+  assert.strictEqual(invalidParcelRes.status, 400);
 
   console.log('\n=== 4. Charge Rule, Booking & EventEmitter Non-Blocking Evidence ===');
   const bookRes = await request(baseUrl, '/parcels', {
@@ -164,6 +210,19 @@ async function runVerification() {
   });
   assert.strictEqual(updateStale.status, 409);
   console.log('Verified optimistic concurrency conflict prevention (HTTP 409 on stale version)');
+
+  // Non-owner attempts cancel -> 403 Forbidden
+  const nonOwnerCancel = await request(baseUrl, `/parcels/${bookRes.data.data._id}/cancel`, {
+    method: 'PATCH',
+    token: nehaToken,
+  });
+  assert.strictEqual(nonOwnerCancel.status, 403);
+
+  // Unknown route -> 404 structured JSON without stack trace
+  const notFoundRes = await request(baseUrl, '/unknown-endpoint');
+  assert.strictEqual(notFoundRes.status, 404);
+  assert.strictEqual(notFoundRes.data.success, false);
+  assert.strictEqual(notFoundRes.data.stack, undefined);
 
   console.log('\nAll backend verification assertions passed!');
 

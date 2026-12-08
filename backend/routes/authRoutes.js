@@ -7,11 +7,10 @@ const router = express.Router();
 
 function signToken(customer) {
   const secret = process.env.JWT_SECRET || 'swiftparcel_super_secret_jwt_key_2026';
-  const expiresIn = process.env.JWT_EXPIRES_IN || '7d';
+  const expiresIn = process.env.JWT_EXPIRES_IN || '1h';
   return jwt.sign(
     {
       id: customer._id,
-      email: customer.email,
       role: customer.role,
     },
     secret,
@@ -19,7 +18,7 @@ function signToken(customer) {
   );
 }
 
-// POST /api/v1/auth/register
+// POST /api/v1/auth/register (Public - role is always customer; client role is ignored)
 router.post('/register', async (req, res, next) => {
   try {
     const { name, email, password, phone } = req.body;
@@ -53,7 +52,7 @@ router.post('/register', async (req, res, next) => {
   }
 });
 
-// POST /api/v1/auth/login
+// POST /api/v1/auth/login (Public - issues 1h JWT containing id and role)
 router.post('/login', async (req, res, next) => {
   try {
     const { email, password } = req.body;
@@ -94,11 +93,22 @@ router.post('/login', async (req, res, next) => {
 });
 
 // GET /api/v1/auth/me
-router.get('/me', authGuard, async (req, res) => {
-  return res.status(200).json({
-    success: true,
-    customer: req.user,
-  });
+router.get('/me', authGuard, async (req, res, next) => {
+  try {
+    const customer = await Customer.findById(req.user.id).select('-password');
+    if (!customer) {
+      return res.status(404).json({
+        success: false,
+        message: 'User not found.',
+      });
+    }
+    return res.status(200).json({
+      success: true,
+      customer,
+    });
+  } catch (err) {
+    next(err);
+  }
 });
 
 module.exports = router;

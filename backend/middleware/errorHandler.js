@@ -1,10 +1,13 @@
+/**
+ * Global error handler registered last, returning structured JSON { success: false, message }
+ * with no stack trace leaked to the client.
+ */
 function errorHandler(err, _req, res, _next) {
   if (err.name === 'ValidationError') {
     const details = Object.values(err.errors).map((e) => e.message);
     return res.status(400).json({
       success: false,
-      message: 'Validation failed',
-      errors: details,
+      message: details.join('; ') || 'Validation failed',
     });
   }
 
@@ -33,7 +36,7 @@ function errorHandler(err, _req, res, _next) {
   const statusCode = err.statusCode || 500;
   return res.status(statusCode).json({
     success: false,
-    message: err.message || 'Internal server error',
+    message: statusCode === 500 ? 'Internal server error' : err.message || 'Request failed',
   });
 }
 

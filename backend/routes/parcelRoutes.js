@@ -1,9 +1,11 @@
 const express = require('express');
 const crypto = require('crypto');
+const mongoose = require('mongoose');
 const Parcel = require('../models/Parcel');
 const Hub = require('../models/Hub');
 const authGuard = require('../middleware/authGuard');
 const authorize = require('../middleware/authorize');
+const validateParcel = require('../middleware/validateParcel');
 const parcelEvents = require('../events/parcelEvents');
 const {
   cache,
@@ -13,22 +15,36 @@ const {
 
 const router = express.Router();
 
+const NEXT_STATUS_MAP = {
+  booked: 'in-transit',
+  'in-transit': 'out-for-delivery',
+  'out-for-delivery': 'delivered',
+};
+
 function generateTrackingId() {
   const timePart = String(Date.now()).slice(-6);
   const randPart = crypto.randomBytes(2).toString('hex').toUpperCase();
   return `SP-${timePart}-${randPart}`;
 }
 
-// POST /api/v1/parcels - Book a new parcel (protected)
-router.post('/', authGuard, async (req, res, next) => {
+function buildParcelLookupQuery(idParam) {
+  const raw = String(idParam || '').trim();
+  if (mongoose.isValidObjectId(raw)) {
+    return { _id: raw };
+  }
+  return { trackingId: raw.toUpperCase() };
+}
+
+// POST /api/v1/parcels - Book a new parcel (Customer only, validated before DB call)
+router.post('/', authGuard, authorize('customer'), validateParcel, async (req, res, next) => {
   try {
     const startNs = process.hrtime.bigint();
     const { originHubId, destinationCity, weightKg, serviceType } = req.body;
 
-    if (!originHubId) {
+    if (!mongoose.isValidObjectId(originHubId)) {
       return res.status(400).json({
         success: false,
-        message: 'Origin hub is required.',
+        message: 'Invalid originHubId format.',
       });
     }
 
@@ -48,34 +64,26 @@ router.post('/', authGuard, async (req, res, next) => {
     }
 
     const numericWeight = Number(weightKg);
-    if (Number.isNaN(numericWeight)) {
-      return res.status(400).json({
-        success: false,
-        message: 'Weight must be a valid number.',
-      });
-    }
-
     const charge = Parcel.calculateCharge(numericWeight, serviceType);
     const trackingId = generateTrackingId();
 
     const parcel = await Parcel.create({
       trackingId,
-      customerId: req.user._id,
+      customerId: req.user.id,
       originHubId: hub._id,
       destinationCity,
       weightKg: numericWeight,
       serviceType,
       charge,
       status: 'booked',
-      lastUpdatedBy: req.user._id,
+      lastUpdatedBy: req.user.id,
     });
 
     await parcel.populate('originHubId', 'name city pincode');
 
-    // Emit asynchronous background event without blocking HTTP response
     parcelEvents.emit('parcel:booked', {
       trackingId: parcel.trackingId,
-      customerEmail: req.user.email,
+      customerId: req.user.id,
       charge: parcel.charge,
       serviceType: parcel.serviceType,
       queuedAt: new Date().toISOString(),
@@ -94,10 +102,10 @@ router.post('/', authGuard, async (req, res, next) => {
   }
 });
 
-// GET /api/v1/parcels/my - Get logged-in customer's parcels (protected)
-router.get('/my', authGuard, async (req, res, next) => {
+// GET /api/v1/parcels/my - List logged-in customer's parcels (Customer)
+router.get('/my', authGuard, authorize('customer'), async (req, res, next) => {
   try {
-    const parcels = await Parcel.find({ customerId: req.user._id })
+    const parcels = await Parcel.find({ customerId: req.user.id })
       .populate('originHubId', 'name city pincode')
       .sort({ createdAt: -1 });
 
@@ -157,11 +165,10 @@ router.get('/track/:trackingId', async (req, res, next) => {
   }
 });
 
-// PATCH /api/v1/parcels/:trackingId/cancel - Customer cancels own booked parcel (protected)
-router.patch('/:trackingId/cancel', authGuard, async (req, res, next) => {
+// PATCH /api/v1/parcels/:id/cancel - Owner only (403 if not the owner)
+router.patch('/:id/cancel', authGuard, async (req, res, next) => {
   try {
-    const trackingId = req.params.trackingId.toUpperCase().trim();
-    const parcel = await Parcel.findOne({ trackingId });
+    const parcel = await Parcel.findOne(buildParcelLookupQuery(req.params.id));
 
     if (!parcel) {
       return res.status(404).json({
@@ -170,10 +177,10 @@ router.patch('/:trackingId/cancel', authGuard, async (req, res, next) => {
       });
     }
 
-    if (String(parcel.customerId) !== String(req.user._id)) {
+    if (String(parcel.customerId) !== String(req.user.id)) {
       return res.status(403).json({
         success: false,
-        message: 'You can only cancel your own parcels.',
+        message: 'Forbidden: you can only cancel your own parcels.',
       });
     }
 
@@ -185,15 +192,15 @@ router.patch('/:trackingId/cancel', authGuard, async (req, res, next) => {
     }
 
     parcel.status = 'cancelled';
-    parcel.lastUpdatedBy = req.user._id;
+    parcel.lastUpdatedBy = req.user.id;
     await parcel.save();
     await parcel.populate('originHubId', 'name city pincode');
 
-    invalidateParcelTrackCache(trackingId);
+    invalidateParcelTrackCache(parcel.trackingId);
 
     parcelEvents.emit('parcel:cancelled', {
       trackingId: parcel.trackingId,
-      customerEmail: req.user.email,
+      customerId: req.user.id,
       queuedAt: new Date().toISOString(),
     });
 
@@ -207,7 +214,7 @@ router.patch('/:trackingId/cancel', authGuard, async (req, res, next) => {
   }
 });
 
-// GET /api/v1/parcels - List all parcels (agent role required)
+// GET /api/v1/parcels - List all parcels (Agent only)
 router.get('/', authGuard, authorize('agent'), async (req, res, next) => {
   try {
     const filter = {};
@@ -237,20 +244,12 @@ router.get('/', authGuard, authorize('agent'), async (req, res, next) => {
   }
 });
 
-// PATCH /api/v1/parcels/:trackingId/status - Update parcel status (agent role required)
-router.patch('/:trackingId/status', authGuard, authorize('agent'), async (req, res, next) => {
+// PATCH /api/v1/parcels/:id/status - Move parcel to next or specified status (Agent only)
+router.patch('/:id/status', authGuard, authorize('agent'), async (req, res, next) => {
   try {
-    const trackingId = req.params.trackingId.toUpperCase().trim();
-    const { status, version } = req.body;
+    const { status, version } = req.body || {};
 
-    if (!status) {
-      return res.status(400).json({
-        success: false,
-        message: 'New status is required.',
-      });
-    }
-
-    const parcel = await Parcel.findOne({ trackingId });
+    const parcel = await Parcel.findOne(buildParcelLookupQuery(req.params.id));
     if (!parcel) {
       return res.status(404).json({
         success: false,
@@ -258,7 +257,6 @@ router.patch('/:trackingId/status', authGuard, authorize('agent'), async (req, r
       });
     }
 
-    // Optimistic concurrency guard: prevents agents from silently overwriting each other's updates
     if (version !== undefined && Number(version) !== parcel.__v) {
       return res.status(409).json({
         success: false,
@@ -276,21 +274,29 @@ router.patch('/:trackingId/status', authGuard, authorize('agent'), async (req, r
       });
     }
 
+    const nextStatus = status || NEXT_STATUS_MAP[parcel.status];
+    if (!nextStatus) {
+      return res.status(400).json({
+        success: false,
+        message: `No next status available from "${parcel.status}".`,
+      });
+    }
+
     const previousStatus = parcel.status;
-    parcel.status = status;
-    parcel.lastUpdatedBy = req.user._id;
+    parcel.status = nextStatus;
+    parcel.lastUpdatedBy = req.user.id;
     await parcel.save();
 
     await parcel.populate('customerId', 'name email phone');
     await parcel.populate('originHubId', 'name city pincode');
 
-    invalidateParcelTrackCache(trackingId);
+    invalidateParcelTrackCache(parcel.trackingId);
 
     parcelEvents.emit('parcel:statusUpdated', {
       trackingId: parcel.trackingId,
       previousStatus,
       newStatus: parcel.status,
-      agentEmail: req.user.email,
+      agentId: req.user.id,
       queuedAt: new Date().toISOString(),
     });
 
