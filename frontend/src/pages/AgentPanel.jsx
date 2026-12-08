@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { useAuth } from '../context/AuthContext';
 import { apiRequest } from '../utils/api';
 
-const STATUS_OPTIONS = ['booked', 'in-transit', 'out-for-delivery', 'delivered'];
+const FLOW = ['booked', 'in-transit', 'out-for-delivery', 'delivered'];
 
 function AgentPanel() {
   const { token } = useAuth();
@@ -133,8 +133,11 @@ function AgentPanel() {
               </thead>
               <tbody>
                 {parcels.map((parcel) => {
-                  const locked =
-                    parcel.status === 'cancelled' || parcel.status === 'delivered';
+                  const currentIndex = FLOW.indexOf(parcel.status);
+                  const nextStatus =
+                    currentIndex !== -1 && currentIndex < FLOW.length - 1
+                      ? FLOW[currentIndex + 1]
+                      : null;
                   return (
                     <tr key={parcel._id}>
                       <td className="tracking-id">{parcel.trackingId}</td>
@@ -155,24 +158,22 @@ function AgentPanel() {
                         <strong>{parcel.status}</strong> (v{parcel.__v})
                       </td>
                       <td>
-                        {locked ? (
+                        {!nextStatus ? (
                           <span style={{ fontSize: '0.82rem', color: '#64748b' }}>
                             Finalized
                           </span>
                         ) : (
-                          <select
-                            className="form-control"
-                            style={{ minWidth: '165px', padding: '0.35rem 0.6rem' }}
-                            value={parcel.status}
+                          <button
+                            type="button"
+                            className="btn btn-primary"
+                            style={{ padding: '0.38rem 0.75rem', fontSize: '0.82rem' }}
                             disabled={updatingId === parcel.trackingId}
-                            onChange={(e) => handleStatusChange(parcel, e.target.value)}
+                            onClick={() => handleStatusChange(parcel, nextStatus)}
                           >
-                            {STATUS_OPTIONS.map((st) => (
-                              <option key={st} value={st}>
-                                {st}
-                              </option>
-                            ))}
-                          </select>
+                            {updatingId === parcel.trackingId
+                              ? 'Updating...'
+                              : `Move to ${nextStatus}`}
+                          </button>
                         )}
                       </td>
                     </tr>

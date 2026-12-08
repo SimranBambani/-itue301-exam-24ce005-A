@@ -12,7 +12,8 @@ Full-stack MERN web platform built for **SwiftParcel** to replace phone bookings
 
 ```text
 ├── backend/
-│   ├── events/parcelEvents.js       # Custom EventEmitter for non-blocking background tasks
+│   ├── events/parcelEvents.js       # Custom EventEmitter subclass (shared singleton)
+│   ├── listeners/notificationListener.js # Async 2s SMS notification listener for parcel-booked
 │   ├── middleware/
 │   │   ├── authGuard.js             # Custom JWT verification middleware (attaches { id, role })
 │   │   ├── authorize.js             # Role-based access control middleware
@@ -109,8 +110,27 @@ It exposes distinct resource URIs (`/api/v1/auth/*`, `/api/v1/hubs/:id`, `/api/v
 | Before Lazy Loading (eager import) | `186.45 kB` (gzip `59.34 kB`) | None (bundled into main JS) |
 | After Lazy Loading (`React.lazy` + `Suspense`) | `182.62 kB` (gzip `58.79 kB`) | `5.01 kB` (gzip `1.91 kB`) (`AgentPanel-B7-CBNUK.js`) |
 
-### 2. In-Memory Caching (`node-cache`) & Non-Blocking `EventEmitter` (`npm run verify` in `backend/`)
-   - `GET /api/v1/hubs` `MISS`: `21.605 ms` lookup (`22.77 ms` total)
-   - `GET /api/v1/hubs` `HIT` (avg of 5 calls): `0.141 ms` lookup (`0.51–0.88 ms` total)
-   - `POST /api/v1/parcels` HTTP handler completed in `16.414 ms`, while `parcel:booked` background listener completed asynchronously in `50 ms` via `setImmediate`.
-   - Optimistic concurrency: stale-version update on `PATCH /api/v1/parcels/:trackingId/status` rejected with `HTTP 409 Conflict`.
+### 2. In-Memory Caching (`node-cache`, 60s TTL) — `GET /api/v1/hubs`
+
+| Run | Cache `MISS` (MongoDB) | Cache `HIT` (`node-cache`) |
+| :--- | :--- | :--- |
+| Call 1 | `4.74 ms` (`X-Cache: MISS`) | `1.22 ms` (`X-Cache: HIT`) |
+| Call 2 | `2.66 ms` (`X-Cache: MISS`) | `0.95 ms` (`X-Cache: HIT`) |
+| Call 3 | `2.49 ms` (`X-Cache: MISS`) | `0.96 ms` (`X-Cache: HIT`) |
+| **Average** | **`3.30 ms`** | **`1.04 ms`** |
+
+Cache hits eliminate the MongoDB network round-trip and Mongoose query deserialization by serving serialized hub records directly from in-process RAM, reducing average response time by roughly 3.2× (and server handler time from `~2.3 ms` down to `~0.3 ms`).
+
+### 3. Non-Blocking `EventEmitter` Console Log Evidence (`parcel-booked`)
+
+```text
+[NOTIFY] start [2026-12-08T09:35:14.206Z] trackingId=SP-514199-E9A4 destinationCity=Mumbai email=customer@swiftparcel.in
+[POST] [/api/v1/parcels] [201] [8.54 ms]
+[NOTIFY] done [2026-12-08T09:35:16.212Z] trackingId=SP-514199-E9A4 destinationCity=Mumbai email=customer@swiftparcel.in (2006 ms)
+```
+
+`POST /api/v1/parcels` returned HTTP `201` in `8.54 ms` before the 2-second (`2006 ms`) SMS simulation completed.
+
+### 4. Scaling Analysis (3 Backend Instances Behind a Load Balancer)
+
+Running 3 Express instances behind a load balancer breaks stateless service design if state lives inside individual Node.js processes. First, `node-cache` maintains three isolated in-memory caches, so invalidating `'hubs:all'` via `PATCH /api/v1/hubs/:id` on Instance A leaves stale hub data cached on Instances B and C until their TTLs expire; replacing `node-cache` with a shared distributed **Redis** cache ensures consistent reads and single-point invalidation across all instances. Second, an in-process `EventEmitter` only exists in the memory of the instance handling `POST /parcels`, so pending 2-second notifications are lost if that instance crashes or restarts and cannot be load-balanced across workers; replacing it with a persistent external queue/broker such as **BullMQ (Redis)** or **RabbitMQ** keeps API instances completely stateless while guaranteeing durable background delivery.

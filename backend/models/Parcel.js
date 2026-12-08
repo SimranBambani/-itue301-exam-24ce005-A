@@ -31,24 +31,23 @@ const parcelSchema = new mongoose.Schema(
       type: Number,
       required: [true, 'Weight is required'],
       min: [0.1, 'Weight must be at least 0.1 kg'],
-      max: [500, 'Weight cannot exceed 500 kg'],
+      max: [30, 'Weight cannot exceed 30 kg'],
     },
     serviceType: {
       type: String,
-      required: [true, 'Service type is required'],
       enum: {
         values: ['standard', 'express'],
         message: 'Service type must be standard or express',
       },
+      default: 'standard',
     },
     charge: {
       type: Number,
       required: [true, 'Charge is required'],
-      min: [50, 'Minimum charge is ₹50'],
+      min: [0, 'Charge cannot be negative'],
     },
     status: {
       type: String,
-      required: [true, 'Status is required'],
       enum: {
         values: ['booked', 'in-transit', 'out-for-delivery', 'delivered', 'cancelled'],
         message: 'Invalid parcel status',
@@ -65,6 +64,9 @@ const parcelSchema = new mongoose.Schema(
     optimisticConcurrency: true,
   }
 );
+
+// Compound index for fast customer parcel history queries sorted newest first
+parcelSchema.index({ customerId: 1, createdAt: -1 });
 
 /**
  * Charge rule: ₹50 + ₹20 × weightKg; multiply by 1.5 for express; round to nearest rupee.

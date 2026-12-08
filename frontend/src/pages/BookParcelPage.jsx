@@ -169,7 +169,7 @@ function BookParcelPage() {
                   className="form-control"
                   type="number"
                   min="0.1"
-                  max="500"
+                  max="30"
                   step="0.1"
                   value={weightKg}
                   onChange={(e) => setWeightKg(e.target.value)}

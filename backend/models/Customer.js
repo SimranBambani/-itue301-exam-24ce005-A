@@ -22,12 +22,11 @@ const customerSchema = new mongoose.Schema(
       type: String,
       required: [true, 'Password is required'],
       minlength: [6, 'Password must be at least 6 characters'],
+      select: false,
     },
     phone: {
       type: String,
-      required: [true, 'Phone number is required'],
       trim: true,
-      match: [/^[6-9]\d{9}$/, 'Phone must be a valid 10-digit mobile number starting with 6-9'],
     },
     role: {
       type: String,

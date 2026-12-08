@@ -8,6 +8,7 @@ function errorHandler(err, _req, res, _next) {
     return res.status(400).json({
       success: false,
       message: details.join('; ') || 'Validation failed',
+      errors: details,
     });
   }
 

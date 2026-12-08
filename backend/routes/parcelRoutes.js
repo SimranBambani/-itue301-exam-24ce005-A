@@ -3,6 +3,7 @@ const crypto = require('crypto');
 const mongoose = require('mongoose');
 const Parcel = require('../models/Parcel');
 const Hub = require('../models/Hub');
+const Customer = require('../models/Customer');
 const authGuard = require('../middleware/authGuard');
 const authorize = require('../middleware/authorize');
 const validateParcel = require('../middleware/validateParcel');
@@ -15,11 +16,7 @@ const {
 
 const router = express.Router();
 
-const NEXT_STATUS_MAP = {
-  booked: 'in-transit',
-  'in-transit': 'out-for-delivery',
-  'out-for-delivery': 'delivered',
-};
+const FLOW = ['booked', 'in-transit', 'out-for-delivery', 'delivered'];
 
 function generateTrackingId() {
   const timePart = String(Date.now()).slice(-6);
@@ -49,17 +46,12 @@ router.post('/', authGuard, authorize('customer'), validateParcel, async (req, r
     }
 
     const hub = await Hub.findById(originHubId);
-    if (!hub) {
-      return res.status(404).json({
-        success: false,
-        message: 'Selected origin hub was not found.',
-      });
-    }
-
-    if (!hub.isOperational) {
+    if (!hub || !hub.isOperational) {
       return res.status(400).json({
         success: false,
-        message: 'Selected origin hub is currently not operational.',
+        message: !hub
+          ? 'Selected origin hub does not exist.'
+          : 'Selected origin hub is currently not operational.',
       });
     }
 
@@ -81,12 +73,11 @@ router.post('/', authGuard, authorize('customer'), validateParcel, async (req, r
 
     await parcel.populate('originHubId', 'name city pincode');
 
-    parcelEvents.emit('parcel:booked', {
+    const customer = await Customer.findById(req.user.id).select('email').lean();
+    parcelEvents.emit('parcel-booked', {
       trackingId: parcel.trackingId,
-      customerId: req.user.id,
-      charge: parcel.charge,
-      serviceType: parcel.serviceType,
-      queuedAt: new Date().toISOString(),
+      destinationCity: parcel.destinationCity,
+      email: customer?.email || 'unknown@swiftparcel.in',
     });
 
     const responseMs = Number(process.hrtime.bigint() - startNs) / 1e6;
@@ -106,7 +97,7 @@ router.post('/', authGuard, authorize('customer'), validateParcel, async (req, r
 router.get('/my', authGuard, authorize('customer'), async (req, res, next) => {
   try {
     const parcels = await Parcel.find({ customerId: req.user.id })
-      .populate('originHubId', 'name city pincode')
+      .populate('originHubId', 'name city')
       .sort({ createdAt: -1 });
 
     return res.status(200).json({
@@ -267,18 +258,20 @@ router.patch('/:id/status', authGuard, authorize('agent'), async (req, res, next
       });
     }
 
-    if (parcel.status === 'cancelled' || parcel.status === 'delivered') {
+    const currentIndex = FLOW.indexOf(parcel.status);
+    if (currentIndex === -1 || currentIndex === FLOW.length - 1) {
       return res.status(400).json({
         success: false,
         message: `Parcel is already "${parcel.status}" and cannot be transitioned further.`,
       });
     }
 
-    const nextStatus = status || NEXT_STATUS_MAP[parcel.status];
-    if (!nextStatus) {
+    const nextStatus = status !== undefined ? status : FLOW[currentIndex + 1];
+    const newIndex = FLOW.indexOf(nextStatus);
+    if (newIndex !== currentIndex + 1) {
       return res.status(400).json({
         success: false,
-        message: `No next status available from "${parcel.status}".`,
+        message: `Invalid status transition from "${parcel.status}" to "${nextStatus}". Allowed order: ${FLOW.join(' -> ')}.`,
       });
     }
 
