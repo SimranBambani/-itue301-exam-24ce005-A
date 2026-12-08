@@ -1,0 +1,178 @@
+const http = require('http');
+const assert = require('assert');
+const mongoose = require('mongoose');
+const app = require('./app');
+const Customer = require('./models/Customer');
+const Hub = require('./models/Hub');
+const Parcel = require('./models/Parcel');
+const parcelEvents = require('./events/parcelEvents');
+
+const TEST_MONGO_URI = process.env.TEST_MONGO_URI || 'mongodb://127.0.0.1:27017/swiftparcel_verify';
+
+async function request(baseUrl, path, { method = 'GET', token, body } = {}) {
+  const res = await fetch(`${baseUrl}${path}`, {
+    method,
+    headers: {
+      'Content-Type': 'application/json',
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    },
+    ...(body ? { body: JSON.stringify(body) } : {}),
+  });
+  const data = await res.json();
+  return { status: res.status, headers: res.headers, data };
+}
+
+async function runVerification() {
+  await mongoose.connect(TEST_MONGO_URI);
+  await Promise.all([
+    Customer.deleteMany({}),
+    Hub.deleteMany({}),
+    Parcel.deleteMany({}),
+  ]);
+
+  // Seed test users and hubs
+  const [customer, agent, admin] = await Customer.create([
+    { name: 'Aarav Patel', email: 'customer@swiftparcel.in', password: 'Password123', phone: '9876543210', role: 'customer' },
+    { name: 'Riya Sharma', email: 'agent@swiftparcel.in', password: 'Password123', phone: '9876543211', role: 'agent' },
+    { name: 'Vikram Mehta', email: 'admin@swiftparcel.in', password: 'Password123', phone: '9876543212', role: 'admin' },
+  ]);
+
+  const hubs = await Hub.create([
+    { name: 'Ahmedabad Central Hub', city: 'Ahmedabad', pincode: '380001', isOperational: true },
+    { name: 'Vadodara Express Hub', city: 'Vadodara', pincode: '390001', isOperational: true },
+    { name: 'Surat Textile Hub', city: 'Surat', pincode: '395003', isOperational: true },
+  ]);
+
+  const server = http.createServer(app);
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}/api/v1`;
+
+  console.log('\n=== 1. Collection Name & Schema Validation Checks ===');
+  assert.strictEqual(Customer.collection.collectionName, 'Customer');
+  assert.strictEqual(Hub.collection.collectionName, 'Hub');
+  assert.strictEqual(Parcel.collection.collectionName, 'Parcel');
+  console.log('Verified exact MongoDB collection names: Customer, Hub, Parcel');
+
+  // Verify schema validations (min, enum, match)
+  let validationCaught = false;
+  try {
+    await Parcel.create({
+      trackingId: 'INVALID',
+      customerId: customer._id,
+      originHubId: hubs[0]._id,
+      destinationCity: 'Mumbai',
+      weightKg: 0.01,
+      serviceType: 'rocket',
+      charge: 10,
+    });
+  } catch (err) {
+    validationCaught = err.name === 'ValidationError';
+    console.log('Verified schema validation errors caught:', Object.keys(err.errors).join(', '));
+  }
+  assert.strictEqual(validationCaught, true);
+
+  console.log('\n=== 2. Auth, JWT & RBAC (authGuard + authorize) ===');
+  const unauthRes = await request(baseUrl, '/parcels/my');
+  assert.strictEqual(unauthRes.status, 401);
+
+  const custLogin = await request(baseUrl, '/auth/login', {
+    method: 'POST',
+    body: { email: 'customer@swiftparcel.in', password: 'Password123' },
+  });
+  assert.strictEqual(custLogin.status, 200);
+  const custToken = custLogin.data.token;
+
+  const agentLogin = await request(baseUrl, '/auth/login', {
+    method: 'POST',
+    body: { email: 'agent@swiftparcel.in', password: 'Password123' },
+  });
+  const agentToken = agentLogin.data.token;
+
+  const adminLogin = await request(baseUrl, '/auth/login', {
+    method: 'POST',
+    body: { email: 'admin@swiftparcel.in', password: 'Password123' },
+  });
+  const adminToken = adminLogin.data.token;
+
+  const forbiddenAgent = await request(baseUrl, '/parcels', { token: custToken });
+  assert.strictEqual(forbiddenAgent.status, 403);
+  console.log('Verified authGuard (401 unauthenticated) & authorize("agent") (403 for customer)');
+
+  console.log('\n=== 3. Node-Cache Measured Evidence (GET /api/v1/hubs) ===');
+  const missRes = await request(baseUrl, '/hubs');
+  assert.strictEqual(missRes.data.cacheStatus, 'MISS');
+
+  const hitTimes = [];
+  for (let i = 0; i < 5; i += 1) {
+    const hitRes = await request(baseUrl, '/hubs');
+    assert.strictEqual(hitRes.data.cacheStatus, 'HIT');
+    hitTimes.push(hitRes.data.lookupMs);
+  }
+  const avgHitMs = (hitTimes.reduce((a, b) => a + b, 0) / hitTimes.length).toFixed(3);
+  console.log(`Hubs Cache MISS lookupMs: ${missRes.data.lookupMs} ms`);
+  console.log(`Hubs Cache HIT avg lookupMs (5 calls): ${avgHitMs} ms`);
+
+  // Verify cache invalidation on admin hub create
+  const newHubRes = await request(baseUrl, '/hubs', {
+    method: 'POST',
+    token: adminToken,
+    body: { name: 'Anand Smart Hub', city: 'Anand', pincode: '388001' },
+  });
+  assert.strictEqual(newHubRes.status, 201);
+  const afterInvalidate = await request(baseUrl, '/hubs');
+  assert.strictEqual(afterInvalidate.data.cacheStatus, 'MISS');
+  assert.strictEqual(afterInvalidate.data.count, 4);
+  console.log('Verified cache invalidation after POST /hubs (next GET is MISS with 4 hubs)');
+
+  console.log('\n=== 4. Charge Rule, Booking & EventEmitter Non-Blocking Evidence ===');
+  const bookRes = await request(baseUrl, '/parcels', {
+    method: 'POST',
+    token: custToken,
+    body: {
+      originHubId: hubs[0]._id,
+      destinationCity: 'Mumbai',
+      weightKg: 2,
+      serviceType: 'express',
+    },
+  });
+  assert.strictEqual(bookRes.status, 201);
+  assert.strictEqual(bookRes.data.data.charge, 135); // (50 + 20*2) * 1.5 = 135
+  const trackingId = bookRes.data.data.trackingId;
+  console.log(`Booked ${trackingId} (2kg express -> ₹${bookRes.data.data.charge}); HTTP handler time: ${bookRes.data.responseMs} ms`);
+
+  // Wait for setImmediate + 40ms async background listener to finish
+  await new Promise((r) => setTimeout(r, 80));
+  const eventLogs = parcelEvents.getRecentLogs();
+  assert(eventLogs.length >= 1);
+  console.log(`Async EventEmitter processed "${eventLogs[0].event}" in background (${eventLogs[0].backgroundDurationMs} ms) without blocking HTTP response`);
+
+  console.log('\n=== 5. Agent Status Update & Optimistic Concurrency Conflict (409) ===');
+  const v0 = bookRes.data.data.__v;
+  const update1 = await request(baseUrl, `/parcels/${trackingId}/status`, {
+    method: 'PATCH',
+    token: agentToken,
+    body: { status: 'in-transit', version: v0 },
+  });
+  assert.strictEqual(update1.status, 200);
+
+  // Second agent attempts update with stale version v0 -> 409 Conflict
+  const updateStale = await request(baseUrl, `/parcels/${trackingId}/status`, {
+    method: 'PATCH',
+    token: agentToken,
+    body: { status: 'delivered', version: v0 },
+  });
+  assert.strictEqual(updateStale.status, 409);
+  console.log('Verified optimistic concurrency conflict prevention (HTTP 409 on stale version)');
+
+  console.log('\nAll backend verification assertions passed!');
+
+  server.close();
+  await mongoose.connection.dropDatabase();
+  await mongoose.disconnect();
+}
+
+runVerification().catch((err) => {
+  console.error('Verification failed:', err);
+  process.exit(1);
+});

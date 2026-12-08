@@ -1,0 +1,109 @@
+# SwiftParcel — Regional Courier & Parcel Platform
+
+Full-stack MERN web platform built for **SwiftParcel** to replace phone bookings and spreadsheet tracking with real-time parcel booking, customer tracking, optimistic concurrency control for delivery agents, `node-cache` acceleration, and asynchronous `EventEmitter` background processing.
+
+## Tech Stack
+
+- **Frontend:** React 18, Vite 5, React Router v6 (`React.lazy` + `Suspense`), Context API (`AuthContext`)
+- **Backend:** Node.js, Express 4, Mongoose 8, JWT (`jsonwebtoken`), `bcryptjs`, `node-cache`, custom Node.js `EventEmitter`
+- **Database:** MongoDB (`Customer`, `Hub`, `Parcel` collections)
+
+## Project Structure
+
+```text
+├── backend/
+│   ├── events/parcelEvents.js       # Custom EventEmitter for non-blocking background tasks
+│   ├── middleware/
+│   │   ├── authGuard.js             # Custom JWT verification middleware
+│   │   ├── authorize.js             # Role-based access control middleware
+│   │   ├── errorHandler.js          # Centralized validation & concurrency error handler
+│   │   └── requestLogger.js         # Global request logger applied to every request
+│   ├── models/
+│   │   ├── Customer.js              # Collection: Customer (bcrypt pre-save hook + validation)
+│   │   ├── Hub.js                   # Collection: Hub (pincode regex, unique name)
+│   │   └── Parcel.js                # Collection: Parcel (optimisticConcurrency + charge rule)
+│   ├── routes/
+│   │   ├── authRoutes.js            # /api/v1/auth/*
+│   │   ├── hubRoutes.js             # /api/v1/hubs/*
+│   │   ├── parcelRoutes.js          # /api/v1/parcels/*
+│   │   └── systemRoutes.js          # /api/v1/health & /api/v1/system/metrics
+│   ├── services/cacheService.js     # node-cache wrapper & cache invalidation helpers
+│   ├── app.js
+│   ├── server.js
+│   ├── seed.js
+│   └── verify_evidence.js           # Automated API, RBAC, cache & EventEmitter verification
+└── frontend/
+    └── src/
+        ├── components/
+        │   ├── NavBar.jsx           # SPA navigation using React Router <Link>
+        │   ├── ParcelCard.jsx       # Presentational parcel card with status color-map & onCancel
+        │   └── ProtectedRoute.jsx   # Token & role guard
+        ├── context/
+        │   └── AuthContext.jsx      # Holds { customer, token, role }, login(), logout()
+        ├── pages/
+        │   ├── LoginPage.jsx        # / (login, customer registration, quick tracker)
+        │   ├── BookParcelPage.jsx   # /book (protected, live derived charge calculation)
+        │   ├── MyParcelsPage.jsx    # /my-parcels (protected, lists ParcelCard items)
+        │   └── AgentPanel.jsx       # /agent (lazy-loaded, role: agent, concurrency guard)
+        └── App.jsx
+```
+
+## Pricing / Charge Rule
+
+`charge = ₹50 + ₹20 × weightKg` (multiplied by `1.5` for `express`, rounded to the nearest rupee).
+Example: `2 kg express = (50 + 40) × 1.5 = ₹135`.
+
+## REST API Endpoints (`/api/v1/`)
+
+| Method | Endpoint | Auth / Role | Description |
+| :--- | :--- | :--- | :--- |
+| `GET` | `/api/v1/health` | Public | Server & MongoDB health status |
+| `GET` | `/api/v1/system/metrics` | `authGuard` | Live `node-cache` stats & `EventEmitter` logs |
+| `POST` | `/api/v1/auth/register` | Public | Register a new customer (`bcryptjs` hashed password) |
+| `POST` | `/api/v1/auth/login` | Public | Authenticate user and issue JWT |
+| `GET` | `/api/v1/auth/me` | `authGuard` | Fetch current authenticated profile |
+| `GET` | `/api/v1/hubs` | Public | List hubs (`node-cache` enabled with `X-Cache` header) |
+| `POST` | `/api/v1/hubs` | `authGuard`, `authorize('admin')` | Create hub & invalidate hubs cache |
+| `PATCH` | `/api/v1/hubs/:id` | `authGuard`, `authorize('admin')` | Update hub status & invalidate hubs cache |
+| `POST` | `/api/v1/parcels` | `authGuard` | Book parcel, compute charge, emit `parcel:booked` |
+| `GET` | `/api/v1/parcels/my` | `authGuard` | List parcels belonging to current customer |
+| `GET` | `/api/v1/parcels/track/:trackingId` | Public | Cached parcel tracking lookup |
+| `PATCH` | `/api/v1/parcels/:trackingId/cancel` | `authGuard` | Cancel own `booked` parcel & emit `parcel:cancelled` |
+| `GET` | `/api/v1/parcels` | `authGuard`, `authorize('agent')` | List/filter all parcels for delivery agents |
+| `PATCH` | `/api/v1/parcels/:trackingId/status` | `authGuard`, `authorize('agent')` | Update status with optimistic concurrency check (`__v`) |
+
+## Running Locally
+
+1. **Start Backend**
+   ```bash
+   cd backend
+   npm install
+   npm run seed
+   npm run dev
+   ```
+2. **Start Frontend**
+   ```bash
+   cd frontend
+   npm install
+   npm run dev
+   ```
+
+### Seeded Demo Accounts (Password: `Password123`)
+- **Customer:** `customer@swiftparcel.in`
+- **Delivery Agent:** `agent@swiftparcel.in`
+- **Admin:** `admin@swiftparcel.in`
+
+## Measured Evidence
+
+### 1. Lazy-Loaded Bundle Chunk (`npm run build` in `frontend/`)
+
+| Build Configuration | Main JS Bundle Size | Separate `AgentPanel` Chunk |
+| :--- | :--- | :--- |
+| Before Lazy Loading (eager import) | `186.45 kB` (gzip `59.34 kB`) | None (bundled into main JS) |
+| After Lazy Loading (`React.lazy` + `Suspense`) | `182.62 kB` (gzip `58.79 kB`) | `5.01 kB` (gzip `1.91 kB`) (`AgentPanel-B7-CBNUK.js`) |
+
+### 2. In-Memory Caching (`node-cache`) & Non-Blocking `EventEmitter` (`npm run verify` in `backend/`)
+   - `GET /api/v1/hubs` `MISS`: `21.605 ms` lookup (`22.77 ms` total)
+   - `GET /api/v1/hubs` `HIT` (avg of 5 calls): `0.141 ms` lookup (`0.51–0.88 ms` total)
+   - `POST /api/v1/parcels` HTTP handler completed in `16.414 ms`, while `parcel:booked` background listener completed asynchronously in `50 ms` via `setImmediate`.
+   - Optimistic concurrency: stale-version update on `PATCH /api/v1/parcels/:trackingId/status` rejected with `HTTP 409 Conflict`.
